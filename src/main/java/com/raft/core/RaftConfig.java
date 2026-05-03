@@ -14,6 +14,8 @@ public class RaftConfig {
     private double packetLossRate = 0.0;
     private double packetDelayRate = 0.0;
     private int maxDelayMs = 100;
+    private int maxLogSize = 10000;
+    private int logCatchupBatchSize = 100;
     
     public RaftConfig() {
         this.peers = new HashSet<>();
@@ -110,5 +112,21 @@ public class RaftConfig {
     
     public void setMaxDelayMs(int maxDelayMs) {
         this.maxDelayMs = maxDelayMs;
+    }
+    
+    public int getMaxLogSize() {
+        return maxLogSize;
+    }
+    
+    public void setMaxLogSize(int maxLogSize) {
+        this.maxLogSize = maxLogSize;
+    }
+    
+    public int getLogCatchupBatchSize() {
+        return logCatchupBatchSize;
+    }
+    
+    public void setLogCatchupBatchSize(int logCatchupBatchSize) {
+        this.logCatchupBatchSize = logCatchupBatchSize;
     }
 }

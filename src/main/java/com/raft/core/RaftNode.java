@@ -56,8 +56,10 @@ public class RaftNode {
     private long lastSnapshotTerm = 0;
     
     private final Map<String, Boolean> votesReceived = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> preVotesReceived = new ConcurrentHashMap<>();
     private volatile long readIndexTerm = 0;
     private final Map<String, Long> heartbeatAcks = new ConcurrentHashMap<>();
+    private volatile boolean inPreVotePhase = false;
     
     public RaftNode(RaftConfig config, LogManager logManager, StateMachine stateMachine,
                     PersistenceManager persistenceManager, NetworkSimulator networkSimulator) {
@@ -133,6 +135,9 @@ public class RaftNode {
                     stateMachine.applySnapshot(snapshotData);
                     commitIndex.set(Math.max(commitIndex.get(), lastSnapshotIndex));
                     lastApplied.set(Math.max(lastApplied.get(), lastSnapshotIndex));
+                    if (logManager instanceof MemoryLogManager) {
+                        ((MemoryLogManager) logManager).setCommitIndex(commitIndex.get());
+                    }
                 }
             }
         } finally {
@@ -163,6 +168,60 @@ public class RaftNode {
         try {
             if (role == Role.LEADER) return;
             
+            inPreVotePhase = true;
+            preVotesReceived.clear();
+            preVotesReceived.put(nodeId, true);
+            
+            long preVoteTerm = currentTerm.get() + 1;
+            
+            logger.info("Node {} starting PreVote for term {}", nodeId, preVoteTerm);
+            
+            Set<String> currentPeers = currentConfig.getPeers();
+            Set<String> nextPeers = jointConsensus && nextConfig != null ? nextConfig.getPeers() : currentPeers;
+            
+            long lastLogIndex = logManager.getLastLogIndex();
+            long lastLogTerm = logManager.getLastLogTerm();
+            
+            Set<String> allVoters = new HashSet<>(currentPeers);
+            if (jointConsensus && nextConfig != null) {
+                allVoters.addAll(nextPeers);
+            }
+            
+            for (String peer : allVoters) {
+                if (peer.equals(nodeId)) continue;
+                
+                final String peerId = peer;
+                scheduler.execute(() -> {
+                    PreVoteRequest request = new PreVoteRequest(preVoteTerm, nodeId, lastLogIndex, lastLogTerm);
+                    networkSimulator.sendPreVoteRequest(nodeId, peerId, request);
+                });
+            }
+            
+            final long expectedTerm = preVoteTerm;
+            scheduler.schedule(() -> {
+                lock.writeLock().lock();
+                try {
+                    if (inPreVotePhase && currentTerm.get() + 1 == expectedTerm) {
+                        logger.info("Node {} PreVote timeout, term={}", nodeId, expectedTerm);
+                        inPreVotePhase = false;
+                    }
+                } finally {
+                    lock.writeLock().unlock();
+                }
+            }, config.getElectionTimeoutMax() + 50, TimeUnit.MILLISECONDS);
+            
+        } finally {
+            lock.writeLock().unlock();
+            resetElectionTimer();
+        }
+    }
+    
+    private void startRealElection() {
+        lock.writeLock().lock();
+        try {
+            if (role == Role.LEADER || !inPreVotePhase) return;
+            
+            inPreVotePhase = false;
             long newTerm = currentTerm.incrementAndGet();
             role = Role.CANDIDATE;
             votedFor = nodeId;
@@ -170,15 +229,12 @@ public class RaftNode {
             votesReceived.clear();
             votesReceived.put(nodeId, true);
             
-            logger.info("Node {} starting election for term {}", nodeId, newTerm);
+            logger.info("Node {} starting real election for term {}", nodeId, newTerm);
             
             saveState();
             
             Set<String> currentPeers = currentConfig.getPeers();
             Set<String> nextPeers = jointConsensus && nextConfig != null ? nextConfig.getPeers() : currentPeers;
-            
-            logger.debug("Node {} election: currentConfig={}, nextConfig={}, jointConsensus={}",
-                    nodeId, currentPeers, nextPeers, jointConsensus);
             
             long lastLogIndex = logManager.getLastLogIndex();
             long lastLogTerm = logManager.getLastLogTerm();
@@ -213,7 +269,6 @@ public class RaftNode {
             
         } finally {
             lock.writeLock().unlock();
-            resetElectionTimer();
         }
     }
     
@@ -333,6 +388,99 @@ public class RaftNode {
             }
         }
         return count;
+    }
+    
+    public PreVoteResponse handlePreVoteRequest(PreVoteRequest request) {
+        lock.writeLock().lock();
+        try {
+            long term = request.getTerm();
+            String candidateId = request.getCandidateId();
+            
+            logger.debug("Node {} received PreVoteRequest from {} for term {}", nodeId, candidateId, term);
+            
+            if (term < currentTerm.get() + 1) {
+                return new PreVoteResponse(currentTerm.get(), false);
+            }
+            
+            boolean canGrantPreVote = false;
+            
+            long lastLogIndex = logManager.getLastLogIndex();
+            long lastLogTerm = logManager.getLastLogTerm();
+            
+            boolean candidateLogUpToDate = false;
+            if (request.getLastLogTerm() > lastLogTerm) {
+                candidateLogUpToDate = true;
+            } else if (request.getLastLogTerm() == lastLogTerm) {
+                candidateLogUpToDate = request.getLastLogIndex() >= lastLogIndex;
+            }
+            
+            if (candidateLogUpToDate) {
+                canGrantPreVote = true;
+                logger.info("Node {} granted PreVote to {} in term {}", nodeId, candidateId, term);
+            }
+            
+            return new PreVoteResponse(currentTerm.get(), canGrantPreVote);
+            
+        } finally {
+            lock.writeLock().unlock();
+            if (role != Role.LEADER) {
+                resetElectionTimer();
+            }
+        }
+    }
+    
+    public void handlePreVoteResponse(PreVoteResponse response, String from) {
+        lock.writeLock().lock();
+        try {
+            if (!inPreVotePhase) return;
+            
+            long term = response.getTerm();
+            
+            if (term > currentTerm.get()) {
+                becomeFollower(term, null);
+                inPreVotePhase = false;
+                return;
+            }
+            
+            if (response.isVoteGranted()) {
+                logger.info("Node {} received PreVote from {} for term {}", nodeId, from, currentTerm.get() + 1);
+                preVotesReceived.put(from, true);
+                
+                Set<String> currentPeers = currentConfig.getPeers();
+                Set<String> nextPeers = jointConsensus && nextConfig != null ? nextConfig.getPeers() : currentPeers;
+                
+                int currentMajority = currentPeers.size() / 2 + 1;
+                int nextMajority = jointConsensus ? (nextPeers.size() / 2 + 1) : currentMajority;
+                
+                int currentVotes = 0;
+                for (String peer : currentPeers) {
+                    if (preVotesReceived.containsKey(peer)) {
+                        currentVotes++;
+                    }
+                }
+                
+                boolean hasCurrentMajority = currentVotes >= currentMajority;
+                boolean hasNextMajority = true;
+                
+                if (jointConsensus) {
+                    int nextVotes = 0;
+                    for (String peer : nextPeers) {
+                        if (preVotesReceived.containsKey(peer)) {
+                            nextVotes++;
+                        }
+                    }
+                    hasNextMajority = nextVotes >= nextMajority;
+                }
+                
+                if (hasCurrentMajority && hasNextMajority) {
+                    logger.info("Node {} won PreVote, starting real election", nodeId);
+                    startRealElection();
+                }
+            }
+            
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
     
     private void becomeFollower(long term, String newLeaderId) {
@@ -557,6 +705,9 @@ public class RaftNode {
             if (request.getLeaderCommit() > commitIndex.get()) {
                 long newCommitIndex = Math.min(request.getLeaderCommit(), logManager.getLastLogIndex());
                 commitIndex.set(newCommitIndex);
+                if (logManager instanceof MemoryLogManager) {
+                    ((MemoryLogManager) logManager).setCommitIndex(newCommitIndex);
+                }
                 logger.debug("Node {} updated commitIndex to {}", nodeId, newCommitIndex);
             }
             
@@ -679,10 +830,13 @@ public class RaftNode {
             
             if (hasCurrentMajority && hasNextMajority) {
                 commitIndex.set(N);
+                if (logManager instanceof MemoryLogManager) {
+                    ((MemoryLogManager) logManager).setCommitIndex(N);
+                }
                 logger.info("Node {} committed index {}, current={}/{}, next={}/{}", 
-                        nodeId, N, currentMatchCount, currentMajority,
-                        jointConsensus ? nextMatchCount : currentMatchCount,
-                        jointConsensus ? (nextPeers.size() / 2 + 1) : currentMajority);
+                           nodeId, N, currentMatchCount, currentMajority,
+                           jointConsensus ? nextMatchCount : currentMatchCount,
+                           jointConsensus ? (nextPeers.size() / 2 + 1) : currentMajority);
             }
         }
     }
@@ -842,7 +996,13 @@ public class RaftNode {
         lock.writeLock().lock();
         try {
             if (role != Role.LEADER) {
-                return new ClientResponse(false, "Not leader", leaderId);
+                String hint = leaderId != null ? leaderId : "unknown";
+                return new ClientResponse(false, "Not leader. Current leader: " + hint, hint);
+            }
+            
+            long logSize = logManager.getLastLogIndex() - lastApplied.get();
+            if (logSize > config.getMaxLogSize()) {
+                return new ClientResponse(false, "Server busy: log too far behind. Please retry later.", leaderId);
             }
             
             ClientSession session = sessions.get(request.getClientId());
@@ -870,7 +1030,7 @@ public class RaftNode {
                 case GET:
                     return handleReadIndexGet(request);
                 default:
-                    return new ClientResponse(false, "Unknown operation", null);
+                    return new ClientResponse(false, "Unknown operation", leaderId);
             }
             
             long lastIndex = logManager.getLastLogIndex();
@@ -890,7 +1050,7 @@ public class RaftNode {
                 return response;
             } catch (Exception e) {
                 pendingRequests.remove(newEntry.getIndex());
-                return new ClientResponse(false, "Timeout: " + e.getMessage(), null);
+                return new ClientResponse(false, "Timeout: " + e.getMessage(), leaderId);
             }
             
         } finally {

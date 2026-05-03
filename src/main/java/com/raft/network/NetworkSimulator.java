@@ -116,6 +116,17 @@ public class NetworkSimulator {
                     InstallSnapshotResponse snapResp2 = (InstallSnapshotResponse) msg.payload;
                     receiver.handleInstallSnapshotResponse(snapResp2, msg.fromNode);
                     break;
+                    
+                case PRE_VOTE_REQUEST:
+                    PreVoteRequest preVoteReq = (PreVoteRequest) msg.payload;
+                    PreVoteResponse preVoteResp = receiver.handlePreVoteRequest(preVoteReq);
+                    sendPreVoteResponse(msg.toNode, msg.fromNode, preVoteResp);
+                    break;
+                    
+                case PRE_VOTE_RESPONSE:
+                    PreVoteResponse preVoteResp2 = (PreVoteResponse) msg.payload;
+                    receiver.handlePreVoteResponse(preVoteResp2, msg.fromNode);
+                    break;
             }
         } catch (Exception e) {
             logger.error("Error delivering message to {}: {}", msg.toNode, e.getMessage());
@@ -144,6 +155,14 @@ public class NetworkSimulator {
     
     public void sendInstallSnapshotResponse(String from, String to, InstallSnapshotResponse response) {
         queueMessage(from, to, MessageType.INSTALL_SNAPSHOT_RESPONSE, response, null);
+    }
+    
+    public void sendPreVoteRequest(String from, String to, PreVoteRequest request) {
+        queueMessage(from, to, MessageType.PRE_VOTE_REQUEST, request, null);
+    }
+    
+    public void sendPreVoteResponse(String from, String to, PreVoteResponse response) {
+        queueMessage(from, to, MessageType.PRE_VOTE_RESPONSE, response, null);
     }
     
     private void queueMessage(String from, String to, MessageType type, Object payload, Object originalRequest) {
@@ -234,7 +253,9 @@ public class NetworkSimulator {
         APPEND_ENTRIES_REQUEST,
         APPEND_ENTRIES_RESPONSE,
         INSTALL_SNAPSHOT_REQUEST,
-        INSTALL_SNAPSHOT_RESPONSE
+        INSTALL_SNAPSHOT_RESPONSE,
+        PRE_VOTE_REQUEST,
+        PRE_VOTE_RESPONSE
     }
     
     private static class DelayedMessage {

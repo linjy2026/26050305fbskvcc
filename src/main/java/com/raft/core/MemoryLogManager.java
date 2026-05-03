@@ -14,6 +14,7 @@ public class MemoryLogManager implements LogManager {
     private final ConcurrentSkipListMap<Long, LogEntry> log = new ConcurrentSkipListMap<>();
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private long firstLogIndex = 1;
+    private long commitIndex = 0;
     
     public MemoryLogManager() {
     }
@@ -76,16 +77,31 @@ public class MemoryLogManager implements LogManager {
     public void truncateFrom(long index) {
         lock.writeLock().lock();
         try {
+            long safeIndex = Math.max(index, commitIndex + 1);
+            if (safeIndex > index) {
+                logger.warn("Attempted to truncate at index={}, but commitIndex={}, truncating at {} instead", 
+                           index, commitIndex, safeIndex);
+            }
+            
             List<Long> keysToRemove = new ArrayList<>();
             for (long key : log.keySet()) {
-                if (key >= index) {
+                if (key >= safeIndex) {
                     keysToRemove.add(key);
                 }
             }
             for (long key : keysToRemove) {
                 log.remove(key);
             }
-            logger.info("Truncated log from index={}, remaining entries: {}", index, log.size());
+            logger.info("Truncated log from index={}, remaining entries: {}", safeIndex, log.size());
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+    
+    public void setCommitIndex(long commitIndex) {
+        lock.writeLock().lock();
+        try {
+            this.commitIndex = Math.max(this.commitIndex, commitIndex);
         } finally {
             lock.writeLock().unlock();
         }
