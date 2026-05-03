@@ -12,65 +12,94 @@ import org.slf4j.LoggerFactory;
 import java.lang.reflect.Type;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class KVStateMachine implements StateMachine {
     private static final Logger logger = LoggerFactory.getLogger(KVStateMachine.class);
     private static final Gson gson = new Gson();
     
-    private final Map<String, byte[]> data = new ConcurrentHashMap<>();
-    private long lastAppliedIndex = 0;
-    private long lastAppliedTerm = 0;
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    
+    private volatile Map<String, byte[]> data = new ConcurrentHashMap<>();
+    private volatile long lastAppliedIndex = 0;
+    private volatile long lastAppliedTerm = 0;
     
     public KVStateMachine() {
     }
     
     @Override
     public void apply(LogEntry entry) {
-        if (entry.getType() == EntryType.NOP) {
+        lock.writeLock().lock();
+        try {
+            if (entry.getType() == EntryType.NOP) {
+                lastAppliedIndex = entry.getIndex();
+                lastAppliedTerm = entry.getTerm();
+                return;
+            }
+            
+            if (entry.getType() == EntryType.PUT) {
+                KVCommand command = KVCommand.fromBytes(entry.getData());
+                if (command != null) {
+                    data.put(command.getKey(), command.getValue());
+                    logger.debug("Applied PUT: key={}", command.getKey());
+                }
+            } else if (entry.getType() == EntryType.DELETE) {
+                KVCommand command = KVCommand.fromBytes(entry.getData());
+                if (command != null) {
+                    data.remove(command.getKey());
+                    logger.debug("Applied DELETE: key={}", command.getKey());
+                }
+            } else if (entry.getType() == EntryType.CONFIGURATION) {
+                logger.debug("Applied configuration change, index={}", entry.getIndex());
+            }
+            
             lastAppliedIndex = entry.getIndex();
             lastAppliedTerm = entry.getTerm();
-            return;
+        } finally {
+            lock.writeLock().unlock();
         }
-        
-        if (entry.getType() == EntryType.PUT) {
-            KVCommand command = KVCommand.fromBytes(entry.getData());
-            if (command != null) {
-                data.put(command.getKey(), command.getValue());
-                logger.debug("Applied PUT: key={}", command.getKey());
-            }
-        } else if (entry.getType() == EntryType.DELETE) {
-            KVCommand command = KVCommand.fromBytes(entry.getData());
-            if (command != null) {
-                data.remove(command.getKey());
-                logger.debug("Applied DELETE: key={}", command.getKey());
-            }
-        } else if (entry.getType() == EntryType.CONFIGURATION) {
-            logger.debug("Applied configuration change, index={}", entry.getIndex());
-        }
-        
-        lastAppliedIndex = entry.getIndex();
-        lastAppliedTerm = entry.getTerm();
     }
     
     public byte[] get(String key) {
-        return data.get(key);
+        lock.readLock().lock();
+        try {
+            return data.get(key);
+        } finally {
+            lock.readLock().unlock();
+        }
     }
     
     public boolean containsKey(String key) {
-        return data.containsKey(key);
+        lock.readLock().lock();
+        try {
+            return data.containsKey(key);
+        } finally {
+            lock.readLock().unlock();
+        }
     }
     
     public Map<String, byte[]> getAllData() {
-        return new ConcurrentHashMap<>(data);
+        lock.readLock().lock();
+        try {
+            return new ConcurrentHashMap<>(data);
+        } finally {
+            lock.readLock().unlock();
+        }
     }
     
     @Override
     public byte[] getSnapshot() {
-        SnapshotData snapshotData = new SnapshotData();
-        snapshotData.setLastAppliedIndex(lastAppliedIndex);
-        snapshotData.setLastAppliedTerm(lastAppliedTerm);
-        snapshotData.setData(data);
-        return gson.toJson(snapshotData).getBytes();
+        lock.readLock().lock();
+        try {
+            SnapshotData snapshotData = new SnapshotData();
+            snapshotData.setLastAppliedIndex(lastAppliedIndex);
+            snapshotData.setLastAppliedTerm(lastAppliedTerm);
+            snapshotData.setData(new ConcurrentHashMap<>(data));
+            return gson.toJson(snapshotData).getBytes();
+        } finally {
+            lock.readLock().unlock();
+        }
     }
     
     @Override
@@ -91,22 +120,40 @@ public class KVStateMachine implements StateMachine {
         SnapshotData snapshot = gson.fromJson(json, type);
         
         if (snapshot != null) {
-            data.clear();
+            Map<String, byte[]> newData = new ConcurrentHashMap<>();
             if (snapshot.getData() != null) {
-                data.putAll(snapshot.getData());
+                newData.putAll(snapshot.getData());
             }
-            lastAppliedIndex = snapshot.getLastAppliedIndex();
-            lastAppliedTerm = snapshot.getLastAppliedTerm();
-            logger.info("Applied snapshot: lastAppliedIndex={}, data size={}", 
+            
+            lock.writeLock().lock();
+            try {
+                this.data = newData;
+                this.lastAppliedIndex = snapshot.getLastAppliedIndex();
+                this.lastAppliedTerm = snapshot.getLastAppliedTerm();
+                
+                logger.info("Applied snapshot atomically: lastAppliedIndex={}, data size={}", 
                         lastAppliedIndex, data.size());
+            } finally {
+                lock.writeLock().unlock();
+            }
         }
     }
     
     public long getLastAppliedIndex() {
-        return lastAppliedIndex;
+        lock.readLock().lock();
+        try {
+            return lastAppliedIndex;
+        } finally {
+            lock.readLock().unlock();
+        }
     }
     
     public long getLastAppliedTerm() {
-        return lastAppliedTerm;
+        lock.readLock().lock();
+        try {
+            return lastAppliedTerm;
+        } finally {
+            lock.readLock().unlock();
+        }
     }
 }
