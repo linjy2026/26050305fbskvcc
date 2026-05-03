@@ -45,7 +45,7 @@ public class RaftClient {
         ClientRequest request = new ClientRequest(clientId, seq, operation, key, value);
         
         int attempts = 0;
-        int maxAttempts = 5;
+        int maxAttempts = 10;
         
         while (attempts < maxAttempts) {
             attempts++;
@@ -53,6 +53,7 @@ public class RaftClient {
             String target = currentLeader;
             if (target == null || !isServerAlive(target)) {
                 target = pickRandomServer();
+                currentLeader = null;
             }
             
             if (target == null) {
@@ -73,13 +74,26 @@ public class RaftClient {
                     currentLeader = target;
                     return response;
                 } else {
-                    if (response.getLeaderHint() != null) {
-                        currentLeader = response.getLeaderHint();
-                        logger.debug("Redirecting to leader: {}", currentLeader);
+                    if (response.getLeaderHint() != null && !response.getLeaderHint().equals("unknown")) {
+                        String newLeader = response.getLeaderHint();
+                        if (!newLeader.equals(currentLeader)) {
+                            logger.info("Received leader hint: {}, switching from {}", newLeader, currentLeader);
+                            currentLeader = newLeader;
+                        }
                     } else {
                         currentLeader = null;
+                    }
+                    
+                    if (response.getMessage() != null && response.getMessage().contains("Server busy")) {
                         try {
-                            Thread.sleep(100 * attempts);
+                            Thread.sleep(500);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return new ClientResponse(false, "Interrupted", null);
+                        }
+                    } else {
+                        try {
+                            Thread.sleep(100 * Math.min(attempts, 5));
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                             return new ClientResponse(false, "Interrupted", null);
@@ -90,7 +104,7 @@ public class RaftClient {
                 logger.error("Error sending request to server {}: {}", target, e.getMessage());
                 currentLeader = null;
                 try {
-                    Thread.sleep(100 * attempts);
+                    Thread.sleep(100 * Math.min(attempts, 5));
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     return new ClientResponse(false, "Interrupted", null);
