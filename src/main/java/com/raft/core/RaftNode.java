@@ -55,6 +55,10 @@ public class RaftNode {
     private long lastSnapshotIndex = 0;
     private long lastSnapshotTerm = 0;
     
+    private final Map<String, Boolean> votesReceived = new ConcurrentHashMap<>();
+    private volatile long readIndexTerm = 0;
+    private final Map<String, Long> heartbeatAcks = new ConcurrentHashMap<>();
+    
     public RaftNode(RaftConfig config, LogManager logManager, StateMachine stateMachine,
                     PersistenceManager persistenceManager, NetworkSimulator networkSimulator) {
         this.config = config;
@@ -163,27 +167,28 @@ public class RaftNode {
             role = Role.CANDIDATE;
             votedFor = nodeId;
             leaderId = null;
+            votesReceived.clear();
+            votesReceived.put(nodeId, true);
             
             logger.info("Node {} starting election for term {}", nodeId, newTerm);
             
             saveState();
             
-            Set<String> voters = currentConfig.getPeers();
-            if (jointConsensus && nextConfig != null) {
-                voters = new HashSet<>(voters);
-                voters.addAll(nextConfig.getPeers());
-            }
+            Set<String> currentPeers = currentConfig.getPeers();
+            Set<String> nextPeers = jointConsensus && nextConfig != null ? nextConfig.getPeers() : currentPeers;
             
-            int totalVoters = voters.size();
-            int votesNeeded = totalVoters / 2 + 1;
-            
-            final AtomicLong votesReceived = new AtomicLong(1);
-            final AtomicBoolean elected = new AtomicBoolean(false);
+            logger.debug("Node {} election: currentConfig={}, nextConfig={}, jointConsensus={}",
+                    nodeId, currentPeers, nextPeers, jointConsensus);
             
             long lastLogIndex = logManager.getLastLogIndex();
             long lastLogTerm = logManager.getLastLogTerm();
             
-            for (String peer : voters) {
+            Set<String> allVoters = new HashSet<>(currentPeers);
+            if (jointConsensus && nextConfig != null) {
+                allVoters.addAll(nextPeers);
+            }
+            
+            for (String peer : allVoters) {
                 if (peer.equals(nodeId)) continue;
                 
                 final String peerId = peer;
@@ -193,12 +198,16 @@ public class RaftNode {
                 });
             }
             
+            final long electionTerm = newTerm;
             scheduler.schedule(() -> {
-                if (role == Role.CANDIDATE && currentTerm.get() == newTerm) {
-                    if (!elected.get()) {
-                        logger.info("Node {} election timeout, term={}", nodeId, newTerm);
-                        becomeFollower(newTerm, null);
+                lock.writeLock().lock();
+                try {
+                    if (role == Role.CANDIDATE && currentTerm.get() == electionTerm) {
+                        logger.info("Node {} election timeout, term={}", nodeId, electionTerm);
+                        becomeFollower(electionTerm, null);
                     }
+                } finally {
+                    lock.writeLock().unlock();
                 }
             }, config.getElectionTimeoutMax() + 50, TimeUnit.MILLISECONDS);
             
@@ -270,29 +279,60 @@ public class RaftNode {
             
             if (response.isVoteGranted()) {
                 logger.info("Node {} received vote from {} for term {}", nodeId, from, currentTerm.get());
+                votesReceived.put(from, true);
                 
-                Set<String> voters = currentConfig.getPeers();
-                if (jointConsensus && nextConfig != null) {
-                    voters = new HashSet<>(voters);
-                    voters.addAll(nextConfig.getPeers());
+                Set<String> currentPeers = currentConfig.getPeers();
+                Set<String> nextPeers = jointConsensus && nextConfig != null ? nextConfig.getPeers() : currentPeers;
+                
+                int currentMajority = currentPeers.size() / 2 + 1;
+                int nextMajority = jointConsensus ? (nextPeers.size() / 2 + 1) : currentMajority;
+                
+                int currentVotes = 0;
+                for (String peer : currentPeers) {
+                    if (votesReceived.containsKey(peer)) {
+                        currentVotes++;
+                    }
                 }
                 
-                int totalVoters = voters.size();
-                int votesNeeded = totalVoters / 2 + 1;
+                boolean hasCurrentMajority = currentVotes >= currentMajority;
+                boolean hasNextMajority = true;
                 
-                int votesReceived = 1;
-                for (String peer : voters) {
-                    if (peer.equals(nodeId)) continue;
-                    CompletableFuture<VoteResponse> future = new CompletableFuture<>();
-                    future.complete(response);
+                if (jointConsensus) {
+                    int nextVotes = 0;
+                    for (String peer : nextPeers) {
+                        if (votesReceived.containsKey(peer)) {
+                            nextVotes++;
+                        }
+                    }
+                    hasNextMajority = nextVotes >= nextMajority;
                 }
                 
-                becomeLeader();
+                logger.debug("Node {} election vote count: current={}/{}, next={}/{}, joint={}",
+                        nodeId, currentVotes, currentMajority, 
+                        jointConsensus ? (getNextVotes(nextPeers)) : currentVotes, nextMajority,
+                        jointConsensus);
+                
+                if (hasCurrentMajority && hasNextMajority) {
+                    logger.info("Node {} won election with both configs: current={}/{}, next={}/{}",
+                            nodeId, currentVotes, currentMajority, 
+                            jointConsensus ? getNextVotes(nextPeers) : currentVotes, nextMajority);
+                    becomeLeader();
+                }
             }
             
         } finally {
             lock.writeLock().unlock();
         }
+    }
+    
+    private int getNextVotes(Set<String> nextPeers) {
+        int count = 0;
+        for (String peer : nextPeers) {
+            if (votesReceived.containsKey(peer)) {
+                count++;
+            }
+        }
+        return count;
     }
     
     private void becomeFollower(long term, String newLeaderId) {
@@ -543,6 +583,10 @@ public class RaftNode {
             
             if (term < currentTerm.get()) return;
             
+            if (response.isSuccess()) {
+                heartbeatAcks.put(from, response.getLastLogIndex());
+            }
+            
             long ni = nextIndex.getOrDefault(from, 1L);
             long mi = matchIndex.getOrDefault(from, 0L);
             
@@ -590,30 +634,55 @@ public class RaftNode {
         
         for (long N = commitIndex.get() + 1; N <= lastIndex; N++) {
             LogEntry entry = logManager.getEntry(N);
-            if (entry == null || entry.getTerm() != currentTerm.get()) {
+            if (entry == null) {
                 continue;
             }
             
-            int matchCount = 1;
-            Set<String> peers = currentConfig.getPeers();
-            if (jointConsensus && nextConfig != null) {
-                peers = new HashSet<>(peers);
-                peers.addAll(nextConfig.getPeers());
+            if (entry.getTerm() != currentTerm.get() && !jointConsensus) {
+                continue;
             }
             
-            for (String peer : peers) {
+            Set<String> currentPeers = currentConfig.getPeers();
+            Set<String> nextPeers = jointConsensus && nextConfig != null ? nextConfig.getPeers() : currentPeers;
+            
+            int currentMatchCount = 1;
+            int nextMatchCount = 1;
+            
+            for (String peer : currentPeers) {
                 if (peer.equals(nodeId)) continue;
                 if (matchIndex.getOrDefault(peer, 0L) >= N) {
-                    matchCount++;
+                    currentMatchCount++;
                 }
             }
             
-            int total = peers.size();
-            int majority = total / 2 + 1;
+            int currentMajority = currentPeers.size() / 2 + 1;
+            boolean hasCurrentMajority = currentMatchCount >= currentMajority;
             
-            if (matchCount >= majority) {
+            boolean hasNextMajority = true;
+            if (jointConsensus && nextConfig != null) {
+                nextMatchCount = 1;
+                for (String peer : nextPeers) {
+                    if (peer.equals(nodeId)) continue;
+                    if (matchIndex.getOrDefault(peer, 0L) >= N) {
+                        nextMatchCount++;
+                    }
+                }
+                int nextMajority = nextPeers.size() / 2 + 1;
+                hasNextMajority = nextMatchCount >= nextMajority;
+            }
+            
+            if (jointConsensus) {
+                logger.debug("Node {} updateCommitIndex: N={}, current={}/{}, next={}/{}, joint=true",
+                        nodeId, N, currentMatchCount, currentMajority, nextMatchCount, 
+                        jointConsensus ? (nextPeers.size() / 2 + 1) : currentMajority);
+            }
+            
+            if (hasCurrentMajority && hasNextMajority) {
                 commitIndex.set(N);
-                logger.info("Node {} committed index {}", nodeId, N);
+                logger.info("Node {} committed index {}, current={}/{}, next={}/{}", 
+                        nodeId, N, currentMatchCount, currentMajority,
+                        jointConsensus ? nextMatchCount : currentMatchCount,
+                        jointConsensus ? (nextPeers.size() / 2 + 1) : currentMajority);
             }
         }
     }
@@ -830,52 +899,111 @@ public class RaftNode {
     }
     
     private ClientResponse handleReadIndexGet(ClientRequest request) {
-        long readIndex = commitIndex.get();
-        
-        if (readIndex == 0) {
-            byte[] value = ((com.raft.kv.KVStateMachine) stateMachine).get(request.getKey());
-            return new ClientResponse(true, "Value from state machine", value);
-        }
-        
-        AtomicBoolean confirmed = new AtomicBoolean(false);
-        AtomicInteger acks = new AtomicInteger(1);
-        
-        Set<String> peers = currentConfig.getPeers();
-        int total = peers.size();
-        int majority = total / 2 + 1;
-        
-        logger.debug("Node {} performing ReadIndex for key={}, readIndex={}", nodeId, request.getKey(), readIndex);
-        
-        sendHeartbeats();
-        
+        lock.writeLock().lock();
         try {
-            Thread.sleep(config.getHeartbeatInterval() + 10);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        
-        if (lastApplied.get() >= readIndex) {
-            byte[] value = ((com.raft.kv.KVStateMachine) stateMachine).get(request.getKey());
-            return new ClientResponse(true, "ReadIndex success", value);
-        } else {
-            lock.readLock().lock();
-            try {
-                while (lastApplied.get() < readIndex) {
-                    lock.readLock().unlock();
-                    try {
-                        Thread.sleep(5);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        return new ClientResponse(false, "Interrupted", null);
-                    }
-                    lock.readLock().lock();
-                }
-            } finally {
-                lock.readLock().unlock();
+            long readIndex = commitIndex.get();
+            long readTerm = currentTerm.get();
+            
+            logger.debug("Node {} starting ReadIndex for key={}, readIndex={}, readTerm={}",
+                    nodeId, request.getKey(), readIndex, readTerm);
+            
+            if (readIndex == 0) {
+                byte[] value = ((com.raft.kv.KVStateMachine) stateMachine).get(request.getKey());
+                return new ClientResponse(true, "Value from state machine", value);
             }
+            
+            LogEntry entry = logManager.getEntry(readIndex);
+            if (entry != null && entry.getTerm() != currentTerm.get()) {
+                logger.warn("Node {} ReadIndex: entry at index {} has term {} != current term {}",
+                        nodeId, readIndex, entry.getTerm(), currentTerm.get());
+            }
+            
+            Set<String> currentPeers = currentConfig.getPeers();
+            Set<String> nextPeers = jointConsensus && nextConfig != null ? nextConfig.getPeers() : currentPeers;
+            
+            heartbeatAcks.clear();
+            heartbeatAcks.put(nodeId, readIndex);
+            
+            Set<String> allPeers = new HashSet<>(currentPeers);
+            if (jointConsensus && nextConfig != null) {
+                allPeers.addAll(nextPeers);
+            }
+            
+            for (String peer : allPeers) {
+                if (peer.equals(nodeId)) continue;
+                scheduler.execute(() -> sendAppendEntries(peer));
+            }
+            
+            long waitStartTime = System.currentTimeMillis();
+            long maxWaitTime = config.getElectionTimeoutMin();
+            boolean majorityConfirmed = false;
+            
+            while (System.currentTimeMillis() - waitStartTime < maxWaitTime) {
+                int currentAcks = 0;
+                int nextAcks = 0;
+                
+                for (String peer : currentPeers) {
+                    if (heartbeatAcks.containsKey(peer)) {
+                        currentAcks++;
+                    }
+                }
+                
+                int currentMajority = currentPeers.size() / 2 + 1;
+                boolean hasCurrentMajority = currentAcks >= currentMajority;
+                
+                boolean hasNextMajority = true;
+                if (jointConsensus && nextConfig != null) {
+                    for (String peer : nextPeers) {
+                        if (heartbeatAcks.containsKey(peer)) {
+                            nextAcks++;
+                        }
+                    }
+                    int nextMajority = nextPeers.size() / 2 + 1;
+                    hasNextMajority = nextAcks >= nextMajority;
+                }
+                
+                if (hasCurrentMajority && hasNextMajority) {
+                    majorityConfirmed = true;
+                    logger.debug("Node {} ReadIndex: confirmed majority, current={}/{}, next={}/{}",
+                            nodeId, currentAcks, currentMajority,
+                            jointConsensus ? nextAcks : currentAcks,
+                            jointConsensus ? (nextPeers.size() / 2 + 1) : currentMajority);
+                    break;
+                }
+                
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return new ClientResponse(false, "Interrupted", null);
+                }
+            }
+            
+            if (!majorityConfirmed) {
+                logger.warn("Node {} ReadIndex: failed to get majority confirmation within timeout", nodeId);
+                return new ClientResponse(false, "Failed to get majority confirmation", null);
+            }
+            
+            logger.debug("Node {} ReadIndex: waiting for lastApplied({}) >= readIndex({})",
+                    nodeId, lastApplied.get(), readIndex);
+            
+            while (lastApplied.get() < readIndex) {
+                try {
+                    Thread.sleep(5);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return new ClientResponse(false, "Interrupted", null);
+                }
+            }
+            
+            logger.debug("Node {} ReadIndex: lastApplied({}) >= readIndex({}), reading state machine",
+                    nodeId, lastApplied.get(), readIndex);
             
             byte[] value = ((com.raft.kv.KVStateMachine) stateMachine).get(request.getKey());
             return new ClientResponse(true, "ReadIndex success", value);
+            
+        } finally {
+            lock.writeLock().unlock();
         }
     }
     
